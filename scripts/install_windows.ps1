@@ -38,7 +38,14 @@ function Resolve-BundleDir {
 }
 
 function Find-FijiPath {
+    # Current Fiji (Jaunch launcher) unpacks to a "Fiji" folder with fiji-windows-x64.exe;
+    # older distributions used "Fiji.app" with ImageJ-win64.exe.
     $candidates = @(
+        "$env:USERPROFILE\Fijiiji-windows-x64.exe",
+        "$env:USERPROFILE\Desktop\Fijiiji-windows-x64.exe",
+        "$env:USERPROFILE\Downloads\Fijiiji-windows-x64.exe",
+        "$env:ProgramFiles\Fijiiji-windows-x64.exe",
+        "$env:USERPROFILE\Fiji.appiji-windows-x64.exe",
         "$env:USERPROFILE\Fiji.app\ImageJ-win64.exe",
         "$env:USERPROFILE\Fiji.app\ImageJ-win32.exe",
         "$env:USERPROFILE\Fiji.app\Fiji-windows-x64.exe",
@@ -64,7 +71,7 @@ function Select-FijiPathDialog {
 
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Title = "Select Fiji executable"
-    $dialog.Filter = "Fiji executable (ImageJ-win*.exe;Fiji-windows*.exe)|ImageJ-win*.exe;Fiji-windows*.exe|Executable files (*.exe)|*.exe|All files (*.*)|*.*"
+    $dialog.Filter = "Fiji executable (fiji-windows*.exe;ImageJ-win*.exe)|fiji-windows*.exe;ImageJ-win*.exe|Executable files (*.exe)|*.exe|All files (*.*)|*.*"
     $dialog.Multiselect = $false
 
     if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
@@ -81,7 +88,7 @@ function Confirm-Or-SelectFijiPath {
         if ($selected) {
             return $selected
         }
-        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-ImageJ-win64.exe> or choose it from the dialog."
+        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-fiji-windows-x64.exe> or choose it from the dialog."
     }
 
     Write-Host ""
@@ -225,7 +232,7 @@ try {
         $FijiPath = Confirm-Or-SelectFijiPath $FijiPath
     }
     if (-not $FijiPath) {
-        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-ImageJ-win64.exe>."
+        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-fiji-windows-x64.exe>."
     }
     if (-not (Test-Path $FijiPath)) {
         throw "Configured Fiji executable does not exist: $FijiPath"

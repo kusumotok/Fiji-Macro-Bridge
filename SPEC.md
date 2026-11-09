@@ -52,7 +52,7 @@ Java 側は TCP + JSON の最小 bridge、Python 側は MCP 変換層のみを�
 
 - 入力: `{ "macro": string }`
 - 成功時出力: `{"result": string, "log_lines_added": number, "log_total_lines": number, "new_images_opened": [{"id": number, "title": string}], "results_table_rows": number}`
-- 失敗時出力: エラー文字列
+- 失敗時出力: `isError: true` と `Error: ...` テキスト
 
 ### `get_results`
 
@@ -68,7 +68,7 @@ Java 側は TCP + JSON の最小 bridge、Python 側は MCP 変換層のみを�
 
 - クラス名は `fiji.mcp.FijiMacroBridge`
 - メニュー登録は `Plugins>Macro Bridge, "Fiji Macro Bridge", fiji.mcp.FijiMacroBridge`
-- 依存は `net.imagej:ij:1.54p` を `provided`、`org.json:json:20231013` を shade
+- 依存は `net.imagej:ij:1.54p` を `provided`、`org.json:json:20231013` を shade し `fiji.mcp.shaded.org.json` に relocate する（Fiji 同梱の org.json と衝突させない）
 - Java 8 target
 
 ### TCP プロトコル
@@ -83,13 +83,17 @@ Java 側は TCP + JSON の最小 bridge、Python 側は MCP 変換層のみを�
 
 ### `run_macro`
 
-- `Interpreter` を新規作成して `setIgnoreErrors(true)` を設定する
+- `Interpreter` を新規作成する。`setIgnoreErrors(true)` は使わない（エラー後も実行が継続し、エラーが検出できないため）
 - `interpreter.run(args.getString("macro"), null)` を worker thread で実行する
-- `interpreter.wasError()` が `true` の場合は `getErrorMessage()` と `getLineNumber()` を使って error response を返す
+- macro error 時は Interpreter が "Macro Error" dialog を出して中断するので、dialog monitor が本文を回収して error response にする
+- dialog を回収できなかった場合は `wasError()` / `getErrorMessage()` と `getLineNumber()` を使って error response を返す
 - `null` は `""` に正規化する
 - `"[aborted]"` は success にせず `{"status":"error","error":"Macro aborted"}` を返す
 - success 時は macro の戻り値文字列に加えて、実行前後の log 行数差分、新規オープン画像一覧、Results Table 行数を `JSONObject` で返す
-- 実行中に操作不能な modal dialog が出た場合は監視スレッドで自動で閉じ、タイトルと本文を error response として返す
+- 実行中に操作不能な modal dialog（タイトルが空のものを含む）が出た場合は監視スレッドで自動で閉じ、タイトルと本文を error response として返す
+- dialog を閉じる前に Interpreter を停止し、dialog の既定値のまま macro が続行しないようにする
+- 本文は ImageJ の `MultiLineLabel` からも回収する
+- worker thread 名は ImageJ の慣例どおり `Macro$` で終わらせ、`IJ.error()` 経由の中断を有効にする
 - ダイアログ本文は AWT / Swing コンポーネントの表示テキストから回収する
 - Debug Window の追加情報は取得しない
 - EDT ラップはしない
@@ -129,7 +133,7 @@ Java 側は TCP + JSON の最小 bridge、Python 側は MCP 変換層のみを�
 
 ## Python MCP Server 仕様
 
-- 依存は `mcp>=1.0.0` のみ
+- 依存は `mcp>=1.30,<2` のみ（SDK v2 は破壊的変更があるため移行まで固定）
 - `.env` や `python-dotenv` は使わない
 - `FIJI_PATH` は必須
 - `FIJI_PORT` は任意、既定値は `5048`
@@ -154,7 +158,7 @@ Java 側は TCP + JSON の最小 bridge、Python 側は MCP 変換層のみを�
 
 - `{"command":"run_macro","args":{"macro":"..."}}` を送る
 - success の result object を compact JSON にして `TextContent` で返す
-- error は `Error: ...` の形で `TextContent` にする
+- error は `isError: true` の `CallToolResult` で返し、本文は `Error: ...` の形の `TextContent` にする
 
 ### `get_results`
 
@@ -172,14 +176,14 @@ Java 側は TCP + JSON の最小 bridge、Python 側は MCP 変換層のみを�
 - `pom.xml` は `maven-shade-plugin` で `org.json` のみ同梱する
 - `plugins.config` を JAR に含める
 - 生成物は `Fiji_Macro_Bridge.jar`
-- `server/requirements.txt` は `mcp>=1.0.0`
+- `server/requirements.txt` は `mcp>=1.30,<2`
 
 ## Claude Desktop 設定
 
 - `command` は `python`
 - `args` は `["path/to/Fiji_Macro_Bridge/server/fiji_mcp_macro.py"]`
 - `env` に `FIJI_PATH` と `FIJI_PORT` を渡す
-- `FIJI_PATH` の例は `path/to/Fiji.app/ImageJ-win64.exe`
+- `FIJI_PATH` の例は `path/to/Fiji/fiji-windows-x64.exe`（旧 `ImageJ-win64.exe` も可）
 
 設定例:
 
@@ -190,7 +194,7 @@ Java 側は TCP + JSON の最小 bridge、Python 側は MCP 変換層のみを�
       "command": "python",
       "args": ["path/to/Fiji_Macro_Bridge/server/fiji_mcp_macro.py"],
       "env": {
-        "FIJI_PATH": "path/to/Fiji.app/ImageJ-win64.exe",
+        "FIJI_PATH": "path/to/Fiji/fiji-windows-x64.exe",
         "FIJI_PORT": "5048"
       }
     }

@@ -8,7 +8,7 @@ import time
 from typing import Any, Dict, List
 
 from mcp.server import Server
-from mcp.types import ImageContent, TextContent, Tool
+from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 5048
@@ -151,7 +151,10 @@ class FijiMacroServer:
                     text = str(result)
                 return [TextContent(type="text", text=text)]
             except Exception as exc:
-                return [TextContent(type="text", text=f"Error: {exc}")]
+                return CallToolResult(
+                    content=[TextContent(type="text", text=f"Error: {exc}")],
+                    isError=True,
+                )
 
     async def run(self) -> None:
         from mcp.server.stdio import stdio_server

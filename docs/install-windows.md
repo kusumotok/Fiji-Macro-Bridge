@@ -37,12 +37,12 @@ install.bat
 ```
 
 If Fiji is found automatically, press Enter to accept the detected executable, type `select` to choose a different Fiji executable, or type `cancel` to stop.
-The installer accepts both `ImageJ-win*.exe` and `Fiji-windows*.exe`.
+The installer looks for the current Fiji launcher `fiji-windows-x64.exe` (in a `Fiji` folder) and also accepts the legacy `ImageJ-win*.exe`.
 
 If Fiji is not installed in a standard location, pass the executable path explicitly:
 
 ```bat
-install.bat -FijiPath "C:\path\to\Fiji.app\ImageJ-win64.exe"
+install.bat -FijiPath "C:\path\to\Fiji\fiji-windows-x64.exe"
 ```
 
 If you do not want the script to edit Claude Desktop config automatically:
@@ -75,7 +75,7 @@ This removes:
 
 ### Fiji was not found automatically
 
-- Use `install.bat -FijiPath "C:\path\to\Fiji.app\ImageJ-win64.exe"`
+- Use `install.bat -FijiPath "C:\path\to\Fiji\fiji-windows-x64.exe"`
 - Or type `select` when prompted and choose the Fiji executable manually
 
 ### Claude Desktop config update failed

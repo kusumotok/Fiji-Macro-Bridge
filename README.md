@@ -44,7 +44,7 @@ source build 時の MCP server command は `python server/fiji_mcp_macro.py` で
       "command": "python",
       "args": ["path/to/Fiji_Macro_Bridge/server/fiji_mcp_macro.py"],
       "env": {
-        "FIJI_PATH": "path/to/Fiji.app/ImageJ-win64.exe",
+        "FIJI_PATH": "path/to/Fiji/fiji-windows-x64.exe",
         "FIJI_PORT": "5048"
       }
     }
@@ -52,7 +52,9 @@ source build 時の MCP server command は `python server/fiji_mcp_macro.py` で
 }
 ```
 
-`launch_fiji` は内部で `ImageJ-win64.exe -eval "run('Fiji Macro Bridge', '5048');"` を使って plugin を起動します。
+`FIJI_PATH` には現行 Fiji の launcher `fiji-windows-x64.exe` を指定します。旧配布物の `ImageJ-win64.exe` も使えます。
+
+`launch_fiji` は内部で `fiji-windows-x64.exe -eval "run('Fiji Macro Bridge', '5048');"` を使って plugin を起動します。
 
 ## 注意
 

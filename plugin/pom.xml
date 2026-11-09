@@ -68,6 +68,13 @@
                                     <include>org.json:json</include>
                                 </includes>
                             </artifactSet>
+                            <relocations>
+                                <!-- Fiji ships its own org.json; keep ours private to avoid duplicate classes. -->
+                                <relocation>
+                                    <pattern>org.json</pattern>
+                                    <shadedPattern>fiji.mcp.shaded.org.json</shadedPattern>
+                                </relocation>
+                            </relocations>
                         </configuration>
                     </execution>
                 </executions>

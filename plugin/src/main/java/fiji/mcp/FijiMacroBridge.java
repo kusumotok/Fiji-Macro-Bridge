@@ -3,6 +3,7 @@ package fiji.mcp;
 import ij.IJ;
 import ij.ImagePlus;
 import ij.WindowManager;
+import ij.gui.MultiLineLabel;
 import ij.macro.Interpreter;
 import ij.measure.ResultsTable;
 import ij.plugin.PlugIn;
@@ -17,6 +18,7 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.awt.Component;
@@ -26,6 +28,7 @@ import java.awt.EventQueue;
 import java.awt.Label;
 import java.awt.TextComponent;
 import java.awt.Window;
+import java.awt.event.WindowEvent;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Hashtable;
@@ -173,13 +176,15 @@ public class FijiMacroBridge implements PlugIn {
         final AtomicReference<Object> resultRef = new AtomicReference<Object>(null);
         final AtomicReference<Throwable> errorRef = new AtomicReference<Throwable>(null);
 
+        // ImageJ only aborts a macro from IJ.error()/Macro.abort() when the thread name ends
+        // with "Macro$", as its own macro threads do.
         Thread worker = new Thread(() -> {
             try {
                 resultRef.set(task.call());
             } catch (Throwable t) {
                 errorRef.set(t);
             }
-        });
+        }, "fiji-macro-bridge-Macro$");
         worker.setDaemon(true);
         worker.start();
         worker.join(timeoutMs);
@@ -208,20 +213,30 @@ public class FijiMacroBridge implements PlugIn {
         int[] idsBefore = WindowManager.getIDList();
         int[] imageIdsBefore = idsBefore != null ? idsBefore : new int[0];
 
-        MacroDialogMonitor monitor = new MacroDialogMonitor();
+        // Errors must not be ignored: with ignoreErrors the interpreter only records the
+        // message and keeps executing. Instead it shows a "Macro Error" dialog, which the
+        // monitor captures and dismisses, and then aborts with "Macro canceled".
+        Interpreter interpreter = new Interpreter();
+        MacroDialogMonitor monitor = new MacroDialogMonitor(interpreter);
         monitor.start();
-        String macroResult;
+        String macroResult = null;
         try {
-            Interpreter interpreter = new Interpreter();
-            interpreter.setIgnoreErrors(true);
-            macroResult = interpreter.run(args.getString("macro"), null);
+            RuntimeException abort = null;
+            try {
+                macroResult = interpreter.run(args.getString("macro"), null);
+            } catch (RuntimeException e) {
+                abort = e;
+            }
             String dialogMessage = monitor.stopAndGetMessage();
 
             if (dialogMessage != null) {
                 throw new Exception(dialogMessage);
             }
-            if (interpreter.wasError()) {
+            if (interpreter.wasError() || interpreter.getErrorMessage() != null) {
                 throw new Exception(formatInterpreterError(interpreter));
+            }
+            if (abort != null) {
+                throw abort;
             }
             if ("[aborted]".equals(macroResult)) {
                 throw new Exception("Macro aborted");
@@ -297,12 +312,19 @@ public class FijiMacroBridge implements PlugIn {
 
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final AtomicReference<String> message = new AtomicReference<String>(null);
+        private final Interpreter interpreter;
         private Thread thread;
+
+        MacroDialogMonitor(Interpreter interpreter) {
+            this.interpreter = interpreter;
+        }
 
         void start() {
             running.set(true);
             thread = new Thread(() -> {
-                while (running.get() && message.get() == null) {
+                // Keep scanning after the first dialog: a dismissed dialog can be followed by
+                // another one, and any of them left open would block the macro thread.
+                while (running.get()) {
                     try {
                         scanAndDismissDialogs();
                         Thread.sleep(POLL_INTERVAL_MS);
@@ -344,31 +366,51 @@ public class FijiMacroBridge implements PlugIn {
                     continue;
                 }
 
-                final String text = collectDialogText(dialog);
-                if (!message.compareAndSet(null, text)) {
-                    return;
-                }
+                message.compareAndSet(null, collectDialogText(dialog));
+                // Flag the macro as done before the dialog returns, so it cannot run the next
+                // statement with the dialog's defaults.
+                stopInterpreter();
+                dismiss(dialog);
+                interpreter.abortMacro();
+                return;
+            }
+        }
 
+        // Interpreter.shutdown() only sets the done flags; abortMacro() would first wait up to
+        // 2s for the macro, which is still blocked by the open dialog.
+        private void stopInterpreter() {
+            try {
+                Method shutdown = Interpreter.class.getDeclaredMethod("shutdown");
+                shutdown.setAccessible(true);
+                shutdown.invoke(interpreter);
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Closing the window is treated as Cancel by ImageJ dialogs (GenericDialog,
+        // YesNoCancelDialog), which aborts the macro the native way; dispose if it stays open.
+        private void dismiss(final Dialog dialog) throws Exception {
+            EventQueue.invokeAndWait(new Runnable() {
+                @Override
+                public void run() {
+                    dialog.dispatchEvent(new WindowEvent(dialog, WindowEvent.WINDOW_CLOSING));
+                }
+            });
+            Thread.sleep(POLL_INTERVAL_MS);
+            if (dialog.isShowing()) {
                 EventQueue.invokeAndWait(new Runnable() {
                     @Override
                     public void run() {
                         dialog.dispose();
                     }
                 });
-                return;
             }
         }
 
+        // Untitled dialogs count too: getBoolean/getString use the macro name as title,
+        // which is empty for macros sent through the bridge.
         private boolean isBlockingDialog(Dialog dialog) {
-            if (!dialog.isModal()) {
-                return false;
-            }
-            String title = dialog.getTitle();
-            if (title == null) {
-                return true;
-            }
-            String normalizedTitle = title.trim();
-            return !normalizedTitle.isEmpty();
+            return dialog.isModal();
         }
 
         private String collectDialogText(Dialog dialog) {
@@ -397,6 +439,8 @@ public class FijiMacroBridge implements PlugIn {
                 addLine(lines, ((JTextComponent) component).getText());
             } else if (component instanceof AbstractButton) {
                 addLine(lines, ((AbstractButton) component).getText());
+            } else if (component instanceof MultiLineLabel) {
+                addMultiLineLabel(lines, (MultiLineLabel) component);
             }
 
             if (component instanceof Container) {
@@ -404,6 +448,22 @@ public class FijiMacroBridge implements PlugIn {
                 for (Component child : children) {
                     collectComponentText(child, lines);
                 }
+            }
+        }
+
+        // ImageJ dialogs (GenericDialog.addMessage, MessageDialog) draw their body text with
+        // MultiLineLabel, a Canvas that exposes no getter for its text.
+        private void addMultiLineLabel(Set<String> lines, MultiLineLabel label) {
+            try {
+                Field field = MultiLineLabel.class.getDeclaredField("lines");
+                field.setAccessible(true);
+                Object value = field.get(label);
+                if (value instanceof String[]) {
+                    for (String line : (String[]) value) {
+                        addLine(lines, line);
+                    }
+                }
+            } catch (Exception ignored) {
             }
         }
 
