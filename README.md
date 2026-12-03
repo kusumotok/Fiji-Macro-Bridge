@@ -77,6 +77,7 @@ If a user asked you to install this bridge:
    - `run_macro` with `newImage("bridge-test", "8-bit ramp", 256, 256, 1); run("Measure"); return getTitle();`
    - `get_results` should return one row of measurements.
    - `get_image_content` should return the ramp image.
+   - If the first `run_macro` right after launch returns an error such as `There are updates available`, Fiji's startup dialog appeared while the macro was running. The bridge has already closed it. Close any partly created image (`close("bridge-test");`) and run the check again.
 4. Only these four tools exist. Tool names from the archived [fiji-mcp-bridge](https://github.com/kusumotok/fiji-mcp-bridge), such as `check_connection`, `list_open_images`, `get_log`, `run_script`, `open_image`, and `get_window_screenshot`, are **not** available. Do the same things with ImageJ macro through `run_macro` (for example `getList("image.titles")`, `getInfo("log")`, `open(path)`).
 5. `run_macro` accepts ImageJ macro language only, not JavaScript or Groovy.
 6. If something fails, tell the user they can report it at [Issues](https://github.com/kusumotok/Fiji-Macro-Bridge/issues).

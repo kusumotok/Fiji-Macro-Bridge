@@ -77,6 +77,7 @@ Windows 向けのパッケージング手順は [docs/build-windows-release.md](
    - `run_macro` に `newImage("bridge-test", "8-bit ramp", 256, 256, 1); run("Measure"); return getTitle();` を渡す
    - `get_results` で計測値が1行返る
    - `get_image_content` でランプ画像が返る
+   - 起動直後の最初の `run_macro` が `There are updates available` のようなエラーを返した場合は、マクロ実行中に Fiji の起動時ダイアログが出たためです。ダイアログはブリッジがすでに閉じています。途中で作られた画像を閉じて（`close("bridge-test");`）、もう一度実行してください。
 4. ツールはこの4つだけです。archive 済みの [fiji-mcp-bridge](https://github.com/kusumotok/fiji-mcp-bridge) にあった `check_connection`、`list_open_images`、`get_log`、`run_script`、`open_image`、`get_window_screenshot` などは**ありません**。同じことは `run_macro` で ImageJ マクロを使って行ってください（例: `getList("image.titles")`、`getInfo("log")`、`open(path)`）。
 5. `run_macro` が受け付けるのは ImageJ マクロ言語だけです。JavaScript や Groovy は使えません。
 6. うまくいかない場合は、[Issues](https://github.com/kusumotok/Fiji-Macro-Bridge/issues) で報告できることをユーザーに伝えてください。
