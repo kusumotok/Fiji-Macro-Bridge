@@ -1,0 +1,17 @@
+# Normalize repository text to LF independent of core.autocrlf.
+* text=auto eol=lf
+
+# Preserve conventional Windows checkout line endings for scripts.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Never apply text conversions to packaged binaries and archives.
+*.jar binary
+*.exe binary
+*.zip binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.tif binary
+*.tiff binary

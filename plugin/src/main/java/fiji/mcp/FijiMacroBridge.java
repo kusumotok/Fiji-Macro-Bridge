@@ -2,8 +2,10 @@ package fiji.mcp;
 
 import ij.IJ;
 import ij.ImagePlus;
+import ij.Macro;
 import ij.WindowManager;
 import ij.gui.MultiLineLabel;
+import ij.gui.WaitForUserDialog;
 import ij.macro.Interpreter;
 import ij.measure.ResultsTable;
 import ij.plugin.PlugIn;
@@ -11,7 +13,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -29,12 +30,15 @@ import java.awt.Label;
 import java.awt.TextComponent;
 import java.awt.Window;
 import java.awt.event.WindowEvent;
-import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.Hashtable;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Set;
-import java.util.concurrent.Callable;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.AbstractButton;
@@ -44,11 +48,26 @@ import javax.swing.text.JTextComponent;
 public class FijiMacroBridge implements PlugIn {
     private static final int DEFAULT_PORT = 5048;
     private static final int CLIENT_SOCKET_TIMEOUT_MS = 30000;
-    private static final long COMMAND_TIMEOUT_MS = 600000L;
+    private static final int MAX_WAIT_MS = 50000;
+    private static final int HISTORY_SIZE = 8;
+    private static final ThreadPoolExecutor clients = new ThreadPoolExecutor(
+            0, 16, 30, TimeUnit.SECONDS, new SynchronousQueue<Runnable>(), task -> {
+                Thread thread = new Thread(task, "fiji-bridge-client");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    // Guard admission only. Never wait for ImageJ or a job while holding this lock.
+    private static final Object admission = new Object();
+    private static final LinkedHashMap<String, MacroJob> history = new LinkedHashMap<>();
+    private static MacroJob latest;
+    private static MacroJob helper;
+    private static boolean reading;
 
     private static volatile ServerSocket serverSocket;
     private static volatile boolean running = false;
     private static volatile Thread serverThread;
+    private static volatile StartupNotice startup;
 
     @Override
     public void run(String arg) {
@@ -59,6 +78,10 @@ public class FijiMacroBridge implements PlugIn {
 
         int port = DEFAULT_PORT;
         String portArg = arg;
+        // IJM run("Fiji Macro Bridge", "...") supplies macro options, not PlugIn.run's arg.
+        if (portArg == null || portArg.trim().isEmpty()) {
+            portArg = Macro.getOptions();
+        }
         if (portArg == null || portArg.trim().isEmpty()) {
             portArg = System.getenv("FIJI_PORT");
         }
@@ -74,17 +97,23 @@ public class FijiMacroBridge implements PlugIn {
 
     private void startServer(int port) {
         try {
-            serverSocket = new ServerSocket(port, 50, java.net.InetAddress.getLoopbackAddress());
+            final ServerSocket listener = new ServerSocket(port, 50, java.net.InetAddress.getByName("127.0.0.1"));
+            serverSocket = listener;
+            startup = new StartupNotice();
             running = true;
             IJ.log("=== Fiji Macro Bridge ===");
             IJ.log("Started on port " + port);
             IJ.log("Waiting for connections...");
 
             serverThread = new Thread(() -> {
-                while (running) {
+                while (!listener.isClosed()) {
                     try {
-                        Socket clientSocket = serverSocket.accept();
-                        handleClient(clientSocket);
+                        Socket clientSocket = listener.accept();
+                        try {
+                            clients.execute(() -> handleClient(clientSocket));
+                        } catch (RejectedExecutionException overloaded) {
+                            clientSocket.close();
+                        }
                     } catch (IOException e) {
                         if (running) {
                             IJ.log("Connection error: " + e.getMessage());
@@ -101,6 +130,7 @@ public class FijiMacroBridge implements PlugIn {
 
     private void stopServer() {
         running = false;
+        startup.stop();
         try {
             if (serverSocket != null && !serverSocket.isClosed()) {
                 serverSocket.close();
@@ -142,8 +172,7 @@ public class FijiMacroBridge implements PlugIn {
                 args = new JSONObject();
             }
 
-            final JSONObject finalArgs = args;
-            Object result = runWithTimeout(() -> executeCommand(command, finalArgs), COMMAND_TIMEOUT_MS);
+            Object result = executeCommand(command, args);
             response.put("status", "success");
             response.put("result", result);
         } catch (Exception e) {
@@ -158,72 +187,177 @@ public class FijiMacroBridge implements PlugIn {
     }
 
     private Object executeCommand(String command, JSONObject args) throws Exception {
-        switch (command) {
-            case "ping":
-                return "pong";
-            case "run_macro":
-                return runMacro(args);
-            case "get_results":
-                return getResults();
-            case "get_image_content":
-                return getImageContent();
-            default:
-                throw new IllegalArgumentException("Unknown command: " + command);
+        if ("ping".equals(command)) {
+            return "pong";
         }
-    }
-
-    private Object runWithTimeout(Callable<Object> task, long timeoutMs) throws Exception {
-        final AtomicReference<Object> resultRef = new AtomicReference<Object>(null);
-        final AtomicReference<Throwable> errorRef = new AtomicReference<Throwable>(null);
-
-        // ImageJ only aborts a macro from IJ.error()/Macro.abort() when the thread name ends
-        // with "Macro$", as its own macro threads do.
-        Thread worker = new Thread(() -> {
-            try {
-                resultRef.set(task.call());
-            } catch (Throwable t) {
-                errorRef.set(t);
+        if ("startup_check".equals(command)) {
+            return startup.check();
+        }
+        if ("run_macro".equals(command) || "wait_macro".equals(command) || "run_helper".equals(command)) {
+            int waitMs = args.has("wait_ms") ? args.getBigDecimal("wait_ms").intValueExact() : MAX_WAIT_MS;
+            if (waitMs < 0 || waitMs > MAX_WAIT_MS) {
+                throw new IllegalArgumentException("wait_ms must be between 0 and " + MAX_WAIT_MS);
             }
-        }, "fiji-macro-bridge-Macro$");
-        worker.setDaemon(true);
-        worker.start();
-        worker.join(timeoutMs);
-
-        if (worker.isAlive()) {
-            worker.interrupt();
-            throw new Exception("Execution timed out");
+            int from = args.has("log_from") ? args.getBigDecimal("log_from").intValueExact() : 0;
+            if (from < 0) throw new IllegalArgumentException("log_from must be non-negative");
+            MacroJob job = "wait_macro".equals(command) ? selectJob(args)
+                    : startMacro(args, "run_helper".equals(command) || args.has("pause_id"));
+            if (job == null) {
+                return new JSONObject().put("state", "idle");
+            }
+            return startup.annotate(MacroLog.since(job.await(waitMs), from));
         }
-        if (errorRef.get() != null) {
-            Throwable error = errorRef.get();
-            throw (error instanceof Exception) ? (Exception) error : new Exception(error.getMessage(), error);
+        if (!"get_results".equals(command) && !"get_image_content".equals(command)) {
+            throw new IllegalArgumentException("Unknown command: " + command);
         }
-        return resultRef.get();
+        MacroPause pause;
+        synchronized (admission) {
+            requireAvailable();
+            pause = activePause();
+            reading = true;
+        }
+        try {
+            if (pause != null) {
+                pause.beginOperation(null);
+            }
+            try {
+                if ("get_results".equals(command)) return ResultsPage.read(args);
+                ImagePlus selected = ImageView.select(args);
+                if (pause != null && selected != WindowManager.getCurrentImage())
+                    throw new IllegalArgumentException("Cannot read another image while macro is paused");
+                return ImageView.render(selected, args);
+            } finally {
+                if (pause != null) {
+                    pause.endOperation();
+                }
+            }
+        } finally {
+            synchronized (admission) {
+                reading = false;
+            }
+        }
     }
 
-    private ImagePlus getActiveImage() throws Exception {
-        ImagePlus imp = WindowManager.getCurrentImage();
-        if (imp == null) {
-            throw new Exception("No image is currently open");
+    private MacroJob startMacro(JSONObject args, boolean asHelper) {
+        String macro = args.getString("macro");
+        synchronized (admission) {
+            requireAvailable();
+            MacroJob job;
+            if (asHelper) {
+                if (latest == null) {
+                    throw new IllegalArgumentException("No paused macro");
+                }
+                MacroPause pause = latest.requirePause(args.getString("pause_id"));
+                job = new MacroJob(latest.id, child -> {
+                    pause.beginOperation(child.id);
+                    try {
+                        return runMacro(macro, child);
+                    } finally {
+                        pause.endOperation();
+                    }
+                });
+                helper = job;
+            } else {
+                if (activePause() != null) {
+                    throw new IllegalStateException("Macro paused. Request not executed. Check wait_macro for pause_id.");
+                }
+                job = new MacroJob(null, root -> runMacro(macro, root));
+                latest = job;
+                helper = null;
+            }
+            history.put(job.id, job);
+            if (history.size() > HISTORY_SIZE) {
+                // Keep the parent addressable even after many helpers at one pause.
+                Iterator<String> keys = history.keySet().iterator();
+                while (keys.hasNext()) {
+                    if (!keys.next().equals(latest.id)) {
+                        keys.remove();
+                        break;
+                    }
+                }
+            }
+            job.start();
+            return job;
         }
-        return imp;
     }
 
-    private JSONObject runMacro(JSONObject args) throws Exception {
-        int logLinesBefore = countLogLines();
+    private MacroJob selectJob(JSONObject args) throws Exception {
+        boolean resume = args.has("resume") && args.getBoolean("resume");
+        boolean cancel = args.has("cancel") && args.getBoolean("cancel");
+        if (resume && cancel) {
+            throw new IllegalArgumentException("Choose either resume or cancel");
+        }
+        MacroJob job;
+        MacroPause target = null;
+        synchronized (admission) {
+            job = args.has("job_id") ? history.get(args.getString("job_id")) : latest;
+            if (job == null && (args.has("job_id") || resume || cancel || args.has("pause_id"))) {
+                throw new IllegalArgumentException("Unknown or expired job_id");
+            }
+            if (resume || cancel) {
+                requireAvailable();
+                target = job.requirePause(args.getString("pause_id"));
+            } else if (args.has("pause_id")) {
+                job.requirePause(args.getString("pause_id"));
+            }
+        }
+        if (target != null) {
+            target.respond(cancel);
+        }
+        return job;
+    }
+
+    // Called under admission. A waiting parent is still active, but can lend
+    // the UI to a single explicitly scoped helper or read operation.
+    private MacroPause activePause() {
+        if (latest == null || latest.done()) {
+            return null;
+        }
+        MacroPause pause = latest.currentPause();
+        if (pause == null) {
+            throw new IllegalStateException("Request not executed. Macro running. Use wait_macro with job_id="
+                    + latest.id);
+        }
+        return pause;
+    }
+
+    private void requireAvailable() {
+        if (reading) {
+            throw new IllegalStateException("Fiji read in progress. Request not executed. Retry later.");
+        }
+        if (helper != null && !helper.done()) {
+            throw new IllegalStateException("Request not executed. Helper running. Use wait_macro with job_id="
+                    + helper.id);
+        }
+    }
+
+
+
+    private JSONObject runMacro(String macro, MacroJob job) throws Exception {
+        // A dialog already on screen cannot have been created by this macro.
+        // In particular, a user may be editing a selection while paused.
+        for (Window window : Window.getWindows()) {
+            if (window instanceof Dialog && window.isShowing() && ((Dialog) window).isModal()) {
+                if (startup.handle((Dialog) window)) continue;
+                throw new IllegalStateException("Fiji already has a modal dialog open. Macro not executed.");
+            }
+        }
         int[] idsBefore = WindowManager.getIDList();
         int[] imageIdsBefore = idsBefore != null ? idsBefore : new int[0];
 
         // Errors must not be ignored: with ignoreErrors the interpreter only records the
         // message and keeps executing. Instead it shows a "Macro Error" dialog, which the
         // monitor captures and dismisses, and then aborts with "Macro canceled".
+        Interpreter previous = Interpreter.getInstance();
+        boolean startedInBatch = Interpreter.isBatchMode();
         Interpreter interpreter = new Interpreter();
-        MacroDialogMonitor monitor = new MacroDialogMonitor(interpreter);
+        MacroDialogMonitor monitor = new MacroDialogMonitor(interpreter, job);
         monitor.start();
         String macroResult = null;
         try {
             RuntimeException abort = null;
             try {
-                macroResult = interpreter.run(args.getString("macro"), null);
+                macroResult = interpreter.run(macro, null);
             } catch (RuntimeException e) {
                 abort = e;
             }
@@ -231,6 +365,9 @@ public class FijiMacroBridge implements PlugIn {
 
             if (dialogMessage != null) {
                 throw new Exception(dialogMessage);
+            }
+            if (monitor.wasCanceled()) {
+                return new JSONObject().put("state", "canceled");
             }
             if (interpreter.wasError() || interpreter.getErrorMessage() != null) {
                 throw new Exception(formatInterpreterError(interpreter));
@@ -243,13 +380,13 @@ public class FijiMacroBridge implements PlugIn {
             }
         } finally {
             monitor.stop();
+            restoreAfterAbort(interpreter, previous, startedInBatch);
         }
 
         if (macroResult == null) {
             macroResult = "";
         }
 
-        int logLinesAfter = countLogLines();
         int[] idsAfter = WindowManager.getIDList();
         int[] imageIdsAfter = idsAfter != null ? idsAfter : new int[0];
 
@@ -275,19 +412,34 @@ public class FijiMacroBridge implements PlugIn {
 
         JSONObject response = new JSONObject();
         response.put("result", macroResult);
-        response.put("log_lines_added", Math.max(0, logLinesAfter - logLinesBefore));
-        response.put("log_total_lines", logLinesAfter);
+        ImagePlus active = WindowManager.getCurrentImage();
+        if (active != null) {
+            response.put("active", new JSONObject().put("id", active.getID()).put("title", active.getTitle()));
+        }
         response.put("new_images_opened", newImages);
         response.put("results_table_rows", getResultsTableRowCount());
         return response;
     }
 
-    private int countLogLines() {
-        String log = IJ.getLog();
-        if (log == null || log.isEmpty()) {
-            return 0;
+    // Interpreter.run(String, String) restores the previous interpreter only
+    // on normal return. IJ1 Cancel throws, and a helper error can clear it.
+    private void restoreAfterAbort(Interpreter interpreter, Interpreter previous, boolean startedInBatch)
+            throws Exception {
+        Interpreter current = Interpreter.getInstance();
+        if (current != null && current != interpreter) {
+            return;
         }
-        return log.split("\n").length;
+        if (current != previous) {
+            Method setInstance = Interpreter.class.getDeclaredMethod("setInstance", Interpreter.class);
+            setInstance.setAccessible(true);
+            setInstance.invoke(null, previous);
+        }
+        if (!startedInBatch && Interpreter.isBatchMode()) {
+            Method setBatchMode = Interpreter.class.getDeclaredMethod("setBatchMode", boolean.class);
+            setBatchMode.setAccessible(true);
+            setBatchMode.invoke(null, false);
+            WindowManager.setTempCurrentImage(null);
+        }
     }
 
     private int getResultsTableRowCount() {
@@ -313,10 +465,18 @@ public class FijiMacroBridge implements PlugIn {
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final AtomicReference<String> message = new AtomicReference<String>(null);
         private final Interpreter interpreter;
+        private final MacroJob job;
+        private final Thread worker = Thread.currentThread();
+        private volatile WaitForUserDialog prompt;
         private Thread thread;
 
-        MacroDialogMonitor(Interpreter interpreter) {
+        MacroDialogMonitor(Interpreter interpreter, MacroJob job) {
             this.interpreter = interpreter;
+            this.job = job;
+        }
+
+        boolean wasCanceled() {
+            return prompt != null && prompt.escPressed();
         }
 
         void start() {
@@ -355,6 +515,11 @@ public class FijiMacroBridge implements PlugIn {
         }
 
         private void scanAndDismissDialogs() throws Exception {
+            // While the parent is paused, modal windows belong to the user
+            // or a helper. The parent's monitor must leave them alone.
+            if (prompt != null && prompt.isShowing()) {
+                return;
+            }
             final Window[] windows = Window.getWindows();
             for (final Window window : windows) {
                 if (!(window instanceof Dialog) || !window.isShowing()) {
@@ -362,16 +527,44 @@ public class FijiMacroBridge implements PlugIn {
                 }
 
                 final Dialog dialog = (Dialog) window;
+                if (dialog instanceof WaitForUserDialog) {
+                    WaitForUserDialog candidate = (WaitForUserDialog) dialog;
+                    if (MacroPause.belongsTo(worker, candidate)) {
+                        if (job.parentId != null) {
+                            // A Java plugin can open this dialog without going
+                            // through IJM's duplicate waitForUser guard. Never
+                            // publish a second pause or abort the parent's dialog.
+                            EventQueue.invokeAndWait(() -> {
+                                if (!candidate.isShowing() || !MacroPause.belongsTo(worker, candidate)) return;
+                                message.compareAndSet(null, "Nested helper waitForUser is not supported: "
+                                        + candidate.getTitle());
+                                stopInterpreter();
+                                candidate.actionPerformed(new java.awt.event.ActionEvent(candidate,
+                                        java.awt.event.ActionEvent.ACTION_PERFORMED, "Cancel"));
+                            });
+                            return;
+                        }
+                        prompt = candidate;
+                        job.announce(new MacroPause(candidate, promptText(candidate)));
+                        return;
+                    }
+                    continue;
+                }
                 if (!isBlockingDialog(dialog)) {
                     continue;
                 }
+                if (startup.handle(dialog)) continue;
 
                 message.compareAndSet(null, collectDialogText(dialog));
                 // Flag the macro as done before the dialog returns, so it cannot run the next
                 // statement with the dialog's defaults.
                 stopInterpreter();
                 dismiss(dialog);
-                interpreter.abortMacro();
+                // abortMacro() closes IJ's global waitForUserDialog, which
+                // belongs to the parent if a helper hits a modal error.
+                if (job.parentId == null) {
+                    interpreter.abortMacro();
+                }
                 return;
             }
         }
@@ -428,6 +621,18 @@ public class FijiMacroBridge implements PlugIn {
             return joinLines(lines);
         }
 
+        private String promptText(WaitForUserDialog dialog) {
+            // Prompt content is user data. Preserve repeated lines and button-like text.
+            for (Component child : dialog.getComponents()) {
+                if (child instanceof MultiLineLabel) {
+                    return String.join("\n", labelLines((MultiLineLabel) child));
+                }
+            }
+            Set<String> lines = new LinkedHashSet<>();
+            collectComponentText(dialog, lines);
+            return joinLines(lines);
+        }
+
         private void collectComponentText(Component component, Set<String> lines) {
             if (component instanceof Label) {
                 addLine(lines, ((Label) component).getText());
@@ -440,7 +645,9 @@ public class FijiMacroBridge implements PlugIn {
             } else if (component instanceof AbstractButton) {
                 addLine(lines, ((AbstractButton) component).getText());
             } else if (component instanceof MultiLineLabel) {
-                addMultiLineLabel(lines, (MultiLineLabel) component);
+                for (String line : labelLines((MultiLineLabel) component)) {
+                    addLine(lines, line);
+                }
             }
 
             if (component instanceof Container) {
@@ -453,18 +660,17 @@ public class FijiMacroBridge implements PlugIn {
 
         // ImageJ dialogs (GenericDialog.addMessage, MessageDialog) draw their body text with
         // MultiLineLabel, a Canvas that exposes no getter for its text.
-        private void addMultiLineLabel(Set<String> lines, MultiLineLabel label) {
+        private String[] labelLines(MultiLineLabel label) {
             try {
                 Field field = MultiLineLabel.class.getDeclaredField("lines");
                 field.setAccessible(true);
                 Object value = field.get(label);
                 if (value instanceof String[]) {
-                    for (String line : (String[]) value) {
-                        addLine(lines, line);
-                    }
+                    return (String[]) value;
                 }
             } catch (Exception ignored) {
             }
+            return new String[0];
         }
 
         private void addLine(Set<String> lines, String text) {
@@ -495,80 +701,4 @@ public class FijiMacroBridge implements PlugIn {
         }
     }
 
-    private JSONArray getResults() throws Exception {
-        ResultsTable rt = ResultsTable.getResultsTable();
-        JSONArray rows = new JSONArray();
-        if (rt == null || rt.size() == 0) {
-            return rows;
-        }
-
-        Hashtable<?, ?> stringColumns = getStringColumns(rt);
-        String[] headings = rt.getHeadings();
-        for (int row = 0; row < rt.size(); row++) {
-            JSONObject rowData = new JSONObject();
-            for (String heading : headings) {
-                if (heading == null || heading.isEmpty() || "Label".equals(heading)) {
-                    continue;
-                }
-
-                int col = rt.getColumnIndex(heading);
-                if (col == ResultsTable.COLUMN_NOT_FOUND) {
-                    continue;
-                }
-
-                if (stringColumns.containsKey(Integer.valueOf(col))) {
-                    String value = rt.getStringValue(col, row);
-                    rowData.put(heading, value != null ? value : JSONObject.NULL);
-                } else {
-                    double value = rt.getValueAsDouble(col, row);
-                    if (Double.isNaN(value) || Double.isInfinite(value)) {
-                        rowData.put(heading, JSONObject.NULL);
-                    } else {
-                        rowData.put(heading, value);
-                    }
-                }
-            }
-
-            String label = rt.getLabel(row);
-            if (label != null && !label.isEmpty()) {
-                rowData.put("Label", label);
-            }
-            rows.put(rowData);
-        }
-        return rows;
-    }
-
-    private Hashtable<?, ?> getStringColumns(ResultsTable rt) throws Exception {
-        Field field = ResultsTable.class.getDeclaredField("stringColumns");
-        field.setAccessible(true);
-        Object value = field.get(rt);
-        if (value == null) {
-            return new Hashtable<Object, Object>();
-        }
-        if (!(value instanceof Hashtable)) {
-            throw new Exception("ResultsTable.stringColumns has unexpected type");
-        }
-
-        Hashtable<?, ?> table = (Hashtable<?, ?>) value;
-        for (Object entry : table.values()) {
-            if (!(entry instanceof ArrayList)) {
-                throw new Exception("ResultsTable.stringColumns has unexpected contents");
-            }
-        }
-        return table;
-    }
-
-    private String getImageContent() throws Exception {
-        ImagePlus imp = getActiveImage();
-        java.awt.image.BufferedImage image;
-        if (imp.getRoi() != null || imp.getOverlay() != null) {
-            image = imp.flatten().getBufferedImage();
-        } else {
-            image = imp.getBufferedImage();
-        }
-
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        javax.imageio.ImageIO.write(image, "png", baos);
-        return java.util.Base64.getEncoder().encodeToString(baos.toByteArray());
-    }
 }

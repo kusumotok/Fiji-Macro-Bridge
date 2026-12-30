@@ -1,6 +1,6 @@
 Fiji Macro Bridge includes the following third-party component in this JAR:
 
-1. org.json:json:20231013
+1. org.json:json:20261213
    - Upstream: https://github.com/stleary/JSON-java
    - License: Public Domain
    - Packaging note: shaded into this JAR

@@ -3,7 +3,8 @@ param(
     [string]$BundleDir = "",
     [string]$FijiPath = "",
     [string]$ServerExePath = "",
-    [string]$ManifestPath = ""
+    [string]$ManifestPath = "",
+    [switch]$ManualOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,7 +36,7 @@ function Show-ResultDialog {
 function Ensure-ParentDir {
     param([string]$Path)
     $parent = Split-Path -Parent $Path
-    if ($parent -and -not (Test-Path $parent)) {
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
 }
@@ -49,10 +50,10 @@ function Write-Utf8NoBom {
 
 function Backup-File {
     param([string]$Path)
-    if (-not (Test-Path $Path)) { return $null }
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $backupPath = "$Path.bak-$stamp"
-    Copy-Item -Path $Path -Destination $backupPath -Force
+    $backupPath = "$Path.bak-$stamp-$([guid]::NewGuid().ToString('N'))"
+    Copy-Item -LiteralPath $Path -Destination $backupPath
     return $backupPath
 }
 
@@ -99,8 +100,8 @@ function Find-ClaudeConfigPath {
         (Join-Path $env:LOCALAPPDATA "Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.json")
     )
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path $candidate)) {
-            return (Resolve-Path $candidate).Path
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
         }
     }
     return $candidates[0]
@@ -144,8 +145,8 @@ function Update-ClaudeConfig {
     param([string]$ConfigPath, [string]$ExePath, [string]$ResolvedFijiPath)
     Ensure-ParentDir $ConfigPath
     $backupPath = Backup-File $ConfigPath
-    if (Test-Path $ConfigPath) {
-        $raw = Get-Content -Path $ConfigPath -Raw
+    if (Test-Path -LiteralPath $ConfigPath) {
+        $raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
         if ([string]::IsNullOrWhiteSpace($raw)) { $config = [pscustomobject]@{} } else { $config = $raw | ConvertFrom-Json }
     } else {
         $config = [pscustomobject]@{}
@@ -184,8 +185,8 @@ FIJI_PORT = "5048"
 $end
 "@
     $existing = ""
-    if (Test-Path $ConfigPath) {
-        $existing = Get-Content -Path $ConfigPath -Raw
+    if (Test-Path -LiteralPath $ConfigPath) {
+        $existing = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
     }
 
     $withoutManaged = [regex]::Replace(
@@ -328,8 +329,8 @@ function Show-ClientSelectionDialog {
 
 function Load-Manifest {
     param([string]$Path)
-    if (-not (Test-Path $Path)) { return [ordered]@{} }
-    $raw = Get-Content -Path $Path -Raw
+    if (-not (Test-Path -LiteralPath $Path)) { return [ordered]@{} }
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
     if ([string]::IsNullOrWhiteSpace($raw)) { return [ordered]@{} }
     $obj = $raw | ConvertFrom-Json
     $manifest = [ordered]@{}
@@ -351,7 +352,7 @@ function Upsert-ConfiguredClient {
         [hashtable]$Entry
     )
     for ($i = 0; $i -lt $ConfiguredClients.Count; $i++) {
-        if ($ConfiguredClients[$i].name -eq $Entry.name) {
+        if ($ConfiguredClients[$i].name -eq $Entry.name -and $ConfiguredClients[$i].path -eq $Entry.path) {
             $ConfiguredClients[$i] = $Entry
             return
         }
@@ -359,17 +360,60 @@ function Upsert-ConfiguredClient {
     [void]$ConfiguredClients.Add($Entry)
 }
 
-if (-not $InstallRoot) { throw "InstallRoot is required." }
-if (-not $BundleDir) { throw "BundleDir is required." }
-if (-not $FijiPath) { throw "FijiPath is required." }
-if (-not $ServerExePath) { throw "ServerExePath is required." }
-if (-not $ManifestPath) { throw "ManifestPath is required." }
-try {
-    $resolvedBundleDir = (Resolve-Path $BundleDir).Path
-    $resolvedFijiPath = (Resolve-Path $FijiPath).Path
-    $resolvedServerExe = (Resolve-Path $ServerExePath).Path
+function Normalize-ClientPath {
+    param([string]$Path)
+    return [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+}
 
+function Assert-ClientConfigPathSafe {
+    param([string]$Path, [string]$Root)
+    $full = Normalize-ClientPath $Path
+    if ((Split-Path -Parent $full) -eq $Root -and (Split-Path -Leaf $full) -like 'manual-setup-*') {
+        throw "Choose a separate client config file. Manual setup snippet names under the installation directory are reserved: $full"
+    }
+    return $full
+}
+
+function Get-ManualSnippetPath {
+    param([string]$Root, [string]$Name, [string[]]$ProtectedPaths)
+    $path = Join-Path $Root $Name
+    # An existing file may have become someone's real config since generation.
+    # Never replace it, even when it is not registered in our manifest.
+    while ((Test-Path -LiteralPath $path) -or $ProtectedPaths -contains $path) {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($Name)
+        $extension = [IO.Path]::GetExtension($Name)
+        $path = Join-Path $Root "$stem-$([guid]::NewGuid().ToString('N'))$extension"
+    }
+    return $path
+}
+
+function Get-ManualSnippetRecord {
+    param([string]$Client, [string]$Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [Convert]::ToBase64String($sha.ComputeHash([IO.File]::ReadAllBytes($Path))) }
+    finally { $sha.Dispose() }
+    return [ordered]@{ client = $Client; path = $Path; sha256_base64 = $hash }
+}
+
+try {
+    if (-not $InstallRoot) { $InstallRoot = $PSScriptRoot }
+    $InstallRoot = (Resolve-Path -LiteralPath $InstallRoot).Path
+    if (-not $ManifestPath) { $ManifestPath = Join-Path $InstallRoot "install_manifest.json" }
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+        throw "Installed manifest not found. Run install.bat first: $ManifestPath"
+    }
     $manifest = Load-Manifest $ManifestPath
+    if (-not $FijiPath) { $FijiPath = $manifest["fiji_path"] }
+    if (-not $ServerExePath) { $ServerExePath = $manifest["installed_exe"] }
+    if (-not $FijiPath -or -not (Test-Path -LiteralPath $FijiPath -PathType Leaf)) {
+        throw "Installed Fiji executable not found. Run install.bat again."
+    }
+    if (-not $ServerExePath -or -not (Test-Path -LiteralPath $ServerExePath -PathType Leaf)) {
+        throw "Installed MCP server executable not found. Run install.bat again."
+    }
+    $resolvedFijiPath = (Resolve-Path -LiteralPath $FijiPath).Path
+    $resolvedServerExe = (Resolve-Path -LiteralPath $ServerExePath).Path
+    # Use the durable install root even when the original extracted ZIP is gone.
     if (-not $manifest.Contains("configured_clients")) {
         $manifest["configured_clients"] = [System.Collections.ArrayList]@()
     }
@@ -380,16 +424,25 @@ try {
 
     $claudePath = Find-ClaudeConfigPath
     $codexPath = Find-CodexConfigPath
-    $customJsonPath = Join-Path $resolvedBundleDir "custom-mcp-config.json"
-    $selection = Show-ClientSelectionDialog -ClaudePath $claudePath -CodexPath $codexPath -CustomJsonPath $customJsonPath
+    $customJsonPath = Join-Path $InstallRoot "custom-mcp-config.json"
+    $selection = if ($ManualOnly) { [pscustomobject]@{ Action = "skip" } } else {
+        Show-ClientSelectionDialog -ClaudePath $claudePath -CodexPath $codexPath -CustomJsonPath $customJsonPath
+    }
 
     if ($selection.Action -eq "cancel") {
         throw "Client setup cancelled."
     }
 
-    $claudeSnippetPath = Join-Path $resolvedBundleDir "manual-setup-claude-desktop.json"
-    $codexSnippetPath = Join-Path $resolvedBundleDir "manual-setup-codex-app.toml"
-    $customJsonSnippetPath = Join-Path $resolvedBundleDir "manual-setup-custom-json.json"
+    # Reject an ambiguous new selection before generating anything or rewriting configs.
+    if ($selection.Action -eq "ok") {
+        if ($selection.ClaudeSelected) { $selection.ClaudePath = Assert-ClientConfigPathSafe $selection.ClaudePath $InstallRoot }
+        if ($selection.CodexSelected) { $selection.CodexPath = Assert-ClientConfigPathSafe $selection.CodexPath $InstallRoot }
+        if ($selection.CustomJsonSelected) { $selection.CustomJsonPath = Assert-ClientConfigPathSafe $selection.CustomJsonPath $InstallRoot }
+    }
+    $protectedPaths = @($configuredClients | Where-Object { $_.path } | ForEach-Object { Normalize-ClientPath $_.path })
+    $claudeSnippetPath = Get-ManualSnippetPath $InstallRoot "manual-setup-claude-desktop.json" $protectedPaths
+    $codexSnippetPath = Get-ManualSnippetPath $InstallRoot "manual-setup-codex-app.toml" $protectedPaths
+    $customJsonSnippetPath = Get-ManualSnippetPath $InstallRoot "manual-setup-custom-json.json" $protectedPaths
     Write-ClaudeSnippet -Path $claudeSnippetPath -ExePath $resolvedServerExe -ResolvedFijiPath $resolvedFijiPath
     Write-CodexSnippet -Path $codexSnippetPath -ExePath $resolvedServerExe -ResolvedFijiPath $resolvedFijiPath
     Write-ClaudeSnippet -Path $customJsonSnippetPath -ExePath $resolvedServerExe -ResolvedFijiPath $resolvedFijiPath
@@ -437,9 +490,9 @@ try {
 
     $manifest["configured_clients"] = $configuredClients
     $manifest["manual_setup_files"] = @(
-        [ordered]@{ client = "claude-desktop"; path = $claudeSnippetPath },
-        [ordered]@{ client = "codex-app"; path = $codexSnippetPath },
-        [ordered]@{ client = "custom-json"; path = $customJsonSnippetPath }
+        (Get-ManualSnippetRecord "claude-desktop" $claudeSnippetPath),
+        (Get-ManualSnippetRecord "codex-app" $codexSnippetPath),
+        (Get-ManualSnippetRecord "custom-json" $customJsonSnippetPath)
     )
     Save-Manifest -Path $ManifestPath -Manifest $manifest
 
@@ -463,9 +516,9 @@ try {
     $summary += "Claude Desktop: $claudeSnippetPath`n"
     $summary += "Codex app: $codexSnippetPath`n"
     $summary += "Custom JSON: $customJsonSnippetPath"
-    Show-ResultDialog -Title "Client Setup Complete" -Message $summary -Icon "Information"
+    if (-not $ManualOnly) { Show-ResultDialog -Title "Client Setup Complete" -Message $summary -Icon "Information" }
 }
 catch {
-    Show-ResultDialog -Title "Client Setup Failed" -Message $_.Exception.Message -Icon "Error"
+    if (-not $ManualOnly) { Show-ResultDialog -Title "Client Setup Failed" -Message $_.Exception.Message -Icon "Error" }
     throw
 }

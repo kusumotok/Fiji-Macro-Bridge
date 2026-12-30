@@ -17,6 +17,9 @@ Thumbs.db
 .claude/
 .codex
 
+# Local design decisions and verification notes
+/DEVELOPMENT_LOG.md
+
 # PyInstaller
 build/
 dist/

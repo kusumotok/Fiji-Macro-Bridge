@@ -13,7 +13,7 @@ set RELEASE_ZIP=release\fiji-macro-bridge-windows-x64.zip
 set DIST_EXE=dist\fiji-mcp-server.exe
 set JAR_FILE=plugin\target\Fiji_Macro_Bridge.jar
 set SERVER_DIR=server
-set PYTHON_LAUNCHER=py -3.11
+if not defined PYTHON_LAUNCHER set PYTHON_LAUNCHER=py -3.14
 set PYTHONUTF8=1
 set PYTHONIOENCODING=utf-8
 
@@ -22,6 +22,10 @@ if not exist "%VENV_DIR%\Scripts\python.exe" (
 )
 
 call "%VENV_DIR%\Scripts\activate.bat" || goto :fail
+
+REM A one-file executable ships the interpreter itself. Do not silently
+REM reuse Windows Python 3.11.9 or another unpatched build environment.
+python -c "import sys; sys.exit(0 if sys.version_info[:2] == (3,14) and sys.version_info[:3] >= (3,14,11) else 'Release build requires security-patched Python 3.14.11 or later 3.14.x; recreate .venv-release with the patched runtime')" || goto :fail
 
 python -m pip install --upgrade pip || goto :fail
 python -m pip install -r "%SERVER_DIR%\requirements-build.txt" || goto :fail
@@ -32,15 +36,17 @@ if exist "%RELEASE_DIR%" rmdir /s /q "%RELEASE_DIR%"
 if exist "%RELEASE_ZIP%" del /f /q "%RELEASE_ZIP%"
 
 python -m pip freeze > requirements-lock.txt || goto :fail
-pip-licenses --format=markdown --with-urls --with-license-file > PYTHON_BUNDLE_LICENSES.md || goto :fail
+pip-licenses --format=markdown --with-urls --with-license-file --no-license-path > PYTHON_BUNDLE_LICENSES.md || goto :fail
+
+REM The executable also redistributes CPython and its bundled libraries.
+python -c "from pathlib import Path; import sys, ssl, pyexpat, zlib; p=Path(sys.base_prefix)/'LICENSE.txt'; assert p.is_file(), 'CPython runtime license missing'; f=open('PYTHON_BUNDLE_LICENSES.md','a',encoding='utf-8'); print('\n## Bundled CPython runtime and licenses\n\nPython',sys.version.split()[0],'/ '+ssl.OPENSSL_VERSION+'/ '+pyexpat.EXPAT_VERSION+'/ zlib '+zlib.ZLIB_RUNTIME_VERSION+'\n',file=f); print(p.read_text(encoding='utf-8'),file=f); f.close()" || goto :fail
 
 pyinstaller --clean "%SERVER_DIR%\fiji_mcp_macro.spec" || goto :fail
 
-if not exist "%JAR_FILE%" (
-    pushd plugin >nul
-    call mvn package || goto :fail_plugin
-    popd >nul
-)
+REM Always rebuild the Java plugin so the packaged EXE cannot pair with a stale JAR.
+pushd plugin >nul
+call mvn package || goto :fail_plugin
+popd >nul
 
 if not exist "%DIST_EXE%" (
     echo Missing built executable: %DIST_EXE%

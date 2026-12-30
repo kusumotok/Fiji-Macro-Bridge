@@ -6,7 +6,7 @@ Released artifacts may contain the following third-party components:
 
 ## Included in `Fiji_Macro_Bridge.jar`
 
-### `org.json:json:20231013`
+### `org.json:json:20261213`
 
 - Project: JSON in Java
 - Upstream: https://github.com/stleary/JSON-java
@@ -22,9 +22,10 @@ Released artifacts may contain the following third-party components:
 - License: Public Domain
 - Notes: Declared with Maven scope `provided`. The code runs against the ImageJ classes already shipped with Fiji and is not redistributed inside the plugin JAR.
 
-### `mcp` Python package
+### Python MCP server dependencies (`mcp`, `jsonschema`, `anyio`)
 
-- Project: Model Context Protocol Python SDK
-- Upstream: https://github.com/modelcontextprotocol/python-sdk
-- License: See the upstream project for the exact version shipped in any packaged executable.
-- Notes: Used by the MCP server implementation. If a standalone executable is distributed, its bundled dependencies should be treated as part of that executable distribution.
+- Direct dependencies are declared in `server/requirements.txt`:
+  - `mcp` (Model Context Protocol Python SDK): https://github.com/modelcontextprotocol/python-sdk (MIT)
+  - `jsonschema`: https://github.com/python-jsonschema/jsonschema (MIT)
+  - `anyio`: https://github.com/agronholm/anyio (MIT)
+- Notes: Used by the Python MCP server implementation. Standalone Windows release bundles (`fiji-mcp-server.exe`) redistribute CPython, its bundled native libraries, and locked Python packages; exact versions and license texts are shipped alongside the executable in `PYTHON_BUNDLE_LICENSES.md` and `requirements-lock.txt`.
