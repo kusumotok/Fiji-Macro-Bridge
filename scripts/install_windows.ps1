@@ -32,13 +32,20 @@ function Resolve-BundleDir {
     param([string]$InputPath)
 
     if ($InputPath) {
-        return (Resolve-Path $InputPath).Path
+        return (Resolve-Path -LiteralPath $InputPath).Path
     }
-    return (Resolve-Path $PSScriptRoot).Path
+    return (Resolve-Path -LiteralPath $PSScriptRoot).Path
 }
 
 function Find-FijiPath {
+    # Current Fiji (Jaunch launcher) unpacks to a "Fiji" folder with fiji-windows-x64.exe;
+    # older distributions used "Fiji.app" with ImageJ-win64.exe.
     $candidates = @(
+        "$env:USERPROFILE\Fiji\fiji-windows-x64.exe",
+        "$env:USERPROFILE\Apps\Fiji\fiji-windows-x64.exe",
+        "$env:USERPROFILE\Desktop\Fiji\fiji-windows-x64.exe",
+        "$env:USERPROFILE\Downloads\Fiji\fiji-windows-x64.exe",
+        "$env:ProgramFiles\Fiji\fiji-windows-x64.exe",
         "$env:USERPROFILE\Fiji.app\ImageJ-win64.exe",
         "$env:USERPROFILE\Fiji.app\ImageJ-win32.exe",
         "$env:USERPROFILE\Fiji.app\Fiji-windows-x64.exe",
@@ -50,8 +57,8 @@ function Find-FijiPath {
     )
 
     foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path $candidate)) {
-            return (Resolve-Path $candidate).Path
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return (Resolve-Path -LiteralPath $candidate).Path
         }
     }
     return $null
@@ -64,7 +71,7 @@ function Select-FijiPathDialog {
 
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Title = "Select Fiji executable"
-    $dialog.Filter = "Fiji executable (ImageJ-win*.exe;Fiji-windows*.exe)|ImageJ-win*.exe;Fiji-windows*.exe|Executable files (*.exe)|*.exe|All files (*.*)|*.*"
+    $dialog.Filter = "Fiji executable (fiji-windows*.exe;ImageJ-win*.exe)|fiji-windows*.exe;ImageJ-win*.exe|Executable files (*.exe)|*.exe|All files (*.*)|*.*"
     $dialog.Multiselect = $false
 
     if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
@@ -81,7 +88,7 @@ function Confirm-Or-SelectFijiPath {
         if ($selected) {
             return $selected
         }
-        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-ImageJ-win64.exe> or choose it from the dialog."
+        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-fiji-windows-x64.exe> or choose it from the dialog."
     }
 
     Write-Host ""
@@ -115,7 +122,7 @@ function Confirm-Or-SelectFijiPath {
 function Ensure-ParentDir {
     param([string]$Path)
     $parent = Split-Path -Parent $Path
-    if ($parent -and -not (Test-Path $parent)) {
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
 }
@@ -193,11 +200,11 @@ function Format-Json {
 function Test-JsonFile {
     param([string]$Path)
 
-    if (-not (Test-Path $Path)) {
+    if (-not (Test-Path -LiteralPath $Path)) {
         throw "Expected JSON file was not created: $Path"
     }
 
-    $raw = Get-Content -Path $Path -Raw
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
     if ([string]::IsNullOrWhiteSpace($raw)) {
         throw "JSON file is empty: $Path"
     }
@@ -209,86 +216,91 @@ try {
     $resolvedBundleDir = Resolve-BundleDir $BundleDir
 
     $bundledServerExe = Join-Path $resolvedBundleDir "fiji-mcp-server.exe"
-    if (-not (Test-Path $bundledServerExe)) {
+    if (-not (Test-Path -LiteralPath $bundledServerExe -PathType Leaf)) {
         throw "Bundled MCP server executable not found: $bundledServerExe"
     }
-    $bundledServerExe = (Resolve-Path $bundledServerExe).Path
+    $bundledServerExe = (Resolve-Path -LiteralPath $bundledServerExe).Path
 
     $jarPath = Join-Path $resolvedBundleDir "Fiji_Macro_Bridge.jar"
-    if (-not (Test-Path $jarPath)) {
+    if (-not (Test-Path -LiteralPath $jarPath -PathType Leaf)) {
         throw "Bundled Fiji plugin JAR not found: $jarPath"
     }
-    $jarPath = (Resolve-Path $jarPath).Path
+    $jarPath = (Resolve-Path -LiteralPath $jarPath).Path
 
     if (-not $FijiPath) {
         $FijiPath = Find-FijiPath
         $FijiPath = Confirm-Or-SelectFijiPath $FijiPath
     }
     if (-not $FijiPath) {
-        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-ImageJ-win64.exe>."
+        throw "Fiji executable not found automatically. Re-run with -FijiPath <path-to-fiji-windows-x64.exe>."
     }
-    if (-not (Test-Path $FijiPath)) {
+    if (-not (Test-Path -LiteralPath $FijiPath -PathType Leaf)) {
         throw "Configured Fiji executable does not exist: $FijiPath"
     }
-    $FijiPath = (Resolve-Path $FijiPath).Path
+    $FijiPath = (Resolve-Path -LiteralPath $FijiPath).Path
 
     $fijiRoot = Split-Path -Parent $FijiPath
     $pluginsDir = Join-Path $fijiRoot "plugins"
-    if (-not (Test-Path $pluginsDir)) {
+    if (-not (Test-Path -LiteralPath $pluginsDir -PathType Container)) {
         throw "Fiji plugins directory not found: $pluginsDir"
     }
 
     $installRoot = Join-Path $env:LOCALAPPDATA "FijiMacroBridge"
-    if (-not (Test-Path $installRoot)) {
+    if (-not (Test-Path -LiteralPath $installRoot)) {
         New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
     }
 
     $installedExe = Join-Path $installRoot "fiji-mcp-server.exe"
-    $exeAlreadyPresent = Test-Path $installedExe
-    Copy-Item -Path $bundledServerExe -Destination $installedExe -Force
+    $exeAlreadyPresent = Test-Path -LiteralPath $installedExe
+    Copy-Item -LiteralPath $bundledServerExe -Destination $installedExe -Force
 
     $installedJar = Join-Path $pluginsDir "Fiji_Macro_Bridge.jar"
-    $jarAlreadyPresent = Test-Path $installedJar
-    Copy-Item -Path $jarPath -Destination $installedJar -Force
+    $jarAlreadyPresent = Test-Path -LiteralPath $installedJar
+    Copy-Item -LiteralPath $jarPath -Destination $installedJar -Force
 
     $uninstallPs1Source = Join-Path $resolvedBundleDir "uninstall_windows.ps1"
     $uninstallBatSource = Join-Path $resolvedBundleDir "uninstall.bat"
     $setupPs1Source = Join-Path $resolvedBundleDir "setup_clients.ps1"
     $setupBatSource = Join-Path $resolvedBundleDir "setup_clients.bat"
-    if (Test-Path $uninstallPs1Source) {
-        Copy-Item -Path $uninstallPs1Source -Destination (Join-Path $installRoot "uninstall_windows.ps1") -Force
+    if (Test-Path -LiteralPath $uninstallPs1Source) {
+        Copy-Item -LiteralPath $uninstallPs1Source -Destination (Join-Path $installRoot "uninstall_windows.ps1") -Force
     }
-    if (Test-Path $uninstallBatSource) {
-        Copy-Item -Path $uninstallBatSource -Destination (Join-Path $installRoot "uninstall.bat") -Force
+    if (Test-Path -LiteralPath $uninstallBatSource) {
+        Copy-Item -LiteralPath $uninstallBatSource -Destination (Join-Path $installRoot "uninstall.bat") -Force
     }
-    if (Test-Path $setupPs1Source) {
-        Copy-Item -Path $setupPs1Source -Destination (Join-Path $installRoot "setup_clients.ps1") -Force
+    if (Test-Path -LiteralPath $setupPs1Source) {
+        Copy-Item -LiteralPath $setupPs1Source -Destination (Join-Path $installRoot "setup_clients.ps1") -Force
     }
-    if (Test-Path $setupBatSource) {
-        Copy-Item -Path $setupBatSource -Destination (Join-Path $installRoot "setup_clients.bat") -Force
+    if (Test-Path -LiteralPath $setupBatSource) {
+        Copy-Item -LiteralPath $setupBatSource -Destination (Join-Path $installRoot "setup_clients.bat") -Force
     }
 
+    $manifestPath = Join-Path $installRoot "install_manifest.json"
+    $configuredClients = @()
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        $previous = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $configuredClients = @($previous.configured_clients | Where-Object { $_ -ne $null })
+    }
     $manifest = [ordered]@{
         install_root = $installRoot
         installed_exe = $installedExe
         installed_jar = $installedJar
         fiji_path = $FijiPath
-        configured_clients = @()
+        configured_clients = $configuredClients
     }
     $manifestJson = $manifest | ConvertTo-Json2 -Depth 10
-    $manifestPath = Join-Path $installRoot "install_manifest.json"
     Write-Utf8NoBom -Path $manifestPath -Content $manifestJson
     Test-JsonFile $manifestPath
 
-    if (-not (Test-Path $installedExe)) {
+    if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
         throw "Installed MCP server executable is missing: $installedExe"
     }
-    if (-not (Test-Path $installedJar)) {
+    if (-not (Test-Path -LiteralPath $installedJar -PathType Leaf)) {
         throw "Installed plugin JAR is missing: $installedJar"
     }
 
     $setupScriptPath = Join-Path $installRoot "setup_clients.ps1"
-    if (Test-Path $setupScriptPath) {
+    if (Test-Path -LiteralPath $setupScriptPath) {
         & powershell -NoProfile -ExecutionPolicy Bypass -File $setupScriptPath `
             -InstallRoot $installRoot `
             -BundleDir $resolvedBundleDir `

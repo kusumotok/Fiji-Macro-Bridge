@@ -11,7 +11,7 @@ function Write-Utf8NoBom {
     )
 
     $parent = Split-Path -Parent $Path
-    if ($parent -and -not (Test-Path $parent)) {
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
 
@@ -93,36 +93,89 @@ function Format-Json {
 function Invoke-DeferredCleanup {
     param([string]$TargetDir)
 
-    $cleanupBat = Join-Path $env:TEMP ("fiji-macro-bridge-cleanup-" + [guid]::NewGuid().ToString() + ".bat")
-    $cleanupLines = @(
-        "@echo off",
-        "timeout /t 2 /nobreak >nul",
-        ('rmdir /s /q "{0}"' -f $TargetDir),
-        ('del /f /q "{0}"' -f $cleanupBat)
-    )
-    [System.IO.File]::WriteAllLines($cleanupBat, $cleanupLines, (New-Object System.Text.ASCIIEncoding))
-    Start-Process -FilePath "cmd.exe" -ArgumentList "/c", $cleanupBat -WindowStyle Hidden
+    $target = (Resolve-Path -LiteralPath $TargetDir).Path
+    $manifestFile = Join-Path $target "install_manifest.json"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [Convert]::ToBase64String($sha.ComputeHash([IO.File]::ReadAllBytes($manifestFile))) }
+    finally { $sha.Dispose() }
+    $pathB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($target))
+    # Encode the path as data (not shell syntax), and only remove known install
+    # artifacts. Keep other files and backups even if they live in this folder.
+    $cleanup = @'
+$ErrorActionPreference = "Stop"
+Start-Sleep -Seconds 2
+$target = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('__PATH__'))
+$manifestFile = Join-Path $target "install_manifest.json"
+if (-not (Test-Path -LiteralPath $target -PathType Container)) { exit }
+if ((Get-Item -LiteralPath $target).Attributes -band [IO.FileAttributes]::ReparsePoint) { exit }
+if (-not (Test-Path -LiteralPath $manifestFile -PathType Leaf)) { exit }
+$sha = [Security.Cryptography.SHA256]::Create()
+try { $hash = [Convert]::ToBase64String($sha.ComputeHash([IO.File]::ReadAllBytes($manifestFile))) }
+finally { $sha.Dispose() }
+if ($hash -cne '__HASH__') { exit }
+$manifest = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+$protected = @($manifest.configured_clients | Where-Object { $_.path } | ForEach-Object { [IO.Path]::GetFullPath($_.path) })
+$files = @('fiji-mcp-server.exe', 'setup_clients.ps1', 'setup_clients.bat', 'uninstall_windows.ps1', 'uninstall.bat')
+foreach ($name in $files) {
+    $path = Join-Path $target $name
+    if ($protected -notcontains $path -and (Test-Path -LiteralPath $path -PathType Leaf)) { Remove-Item -LiteralPath $path -Force }
+}
+# A template may have been adopted as a live config or edited by a user.
+# Only clean up explicitly recorded, unchanged snippets within this install.
+foreach ($entry in @($manifest.manual_setup_files)) {
+    if (-not $entry.path -or -not $entry.sha256_base64) { continue }
+    $path = [IO.Path]::GetFullPath($entry.path)
+    if ((Split-Path -Parent $path) -ne $target -or $protected -contains $path) { continue }
+    if ((Split-Path -Leaf $path) -notmatch '^manual-setup-(claude-desktop|codex-app|custom-json)(-[0-9a-f]{32})?\.(json|toml)$') { continue }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    if ((Get-Item -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [Convert]::ToBase64String($sha.ComputeHash([IO.File]::ReadAllBytes($path))) }
+    finally { $sha.Dispose() }
+    if ($digest -ceq $entry.sha256_base64) { Remove-Item -LiteralPath $path -Force }
+}
+Remove-Item -LiteralPath $manifestFile -Force
+if (-not (Get-ChildItem -LiteralPath $target -Force | Select-Object -First 1)) {
+    [IO.Directory]::Delete($target, $false)
+}
+'@
+    $cleanup = $cleanup.Replace('__PATH__', $pathB64).Replace('__HASH__', $hash)
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup))
+    $windowsPowerShell = (Get-Command powershell.exe -ErrorAction Stop).Source
+    Start-Process -FilePath $windowsPowerShell -ArgumentList "-NoProfile", "-NonInteractive", "-EncodedCommand", $encoded -WindowStyle Hidden
+}
+
+function Backup-File {
+    param([string]$Path)
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $backupPath = "$Path.bak-$stamp-$([guid]::NewGuid().ToString('N'))"
+    Copy-Item -LiteralPath $Path -Destination $backupPath
+    return $backupPath
 }
 
 if (-not $InstallRoot) {
     $InstallRoot = Join-Path $env:LOCALAPPDATA "FijiMacroBridge"
 }
-
-$manifestPath = Join-Path $InstallRoot "install_manifest.json"
-if (-not (Test-Path $manifestPath)) {
-    throw "Install manifest not found: $manifestPath"
+$InstallRoot = (Resolve-Path -LiteralPath $InstallRoot).Path
+if ((Get-Item -LiteralPath $InstallRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw "Refusing to uninstall through a reparse point: $InstallRoot"
 }
+$manifestPath = Join-Path $InstallRoot "install_manifest.json"
+if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "Install manifest not found: $manifestPath" }
 
-$manifest = Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
+$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if (-not $manifest.install_root -or [IO.Path]::GetFullPath($manifest.install_root) -ne $InstallRoot) {
+    throw "Install manifest does not match this installation directory."
+}
 
 function Remove-ClaudeServerEntry {
     param([string]$ConfigPath)
 
-    if (-not $ConfigPath -or -not (Test-Path $ConfigPath)) {
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
         return
     }
 
-    $raw = Get-Content -Path $ConfigPath -Raw
+    $raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
     if ([string]::IsNullOrWhiteSpace($raw)) {
         return
     }
@@ -137,17 +190,18 @@ function Remove-ClaudeServerEntry {
 
     $config.mcpServers.PSObject.Properties.Remove("fiji-macro")
     $json = $config | ConvertTo-Json2 -Depth 20
+    $null = Backup-File $ConfigPath
     Write-Utf8NoBom -Path $ConfigPath -Content $json
 }
 
 function Remove-CodexManagedBlock {
     param([string]$ConfigPath)
 
-    if (-not $ConfigPath -or -not (Test-Path $ConfigPath)) {
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
         return
     }
 
-    $raw = Get-Content -Path $ConfigPath -Raw
+    $raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
     if ([string]::IsNullOrWhiteSpace($raw)) {
         return
     }
@@ -155,7 +209,10 @@ function Remove-CodexManagedBlock {
     $begin = "# BEGIN Fiji Macro Bridge"
     $end = "# END Fiji Macro Bridge"
     $updated = [regex]::Replace($raw, [regex]::Escape($begin) + ".*?" + [regex]::Escape($end) + "(\r?\n)?", "", 'Singleline')
-    Write-Utf8NoBom -Path $ConfigPath -Content $updated
+    if ($updated -cne $raw) {
+        $null = Backup-File $ConfigPath
+        Write-Utf8NoBom -Path $ConfigPath -Content $updated
+    }
 }
 
 if ($manifest.configured_clients) {
@@ -170,11 +227,11 @@ if ($manifest.configured_clients) {
     }
 }
 
-if ($manifest.installed_jar -and (Test-Path $manifest.installed_jar)) {
-    Remove-Item -Path $manifest.installed_jar -Force
+if ($manifest.installed_jar -and (Test-Path -LiteralPath $manifest.installed_jar -PathType Leaf)) {
+    Remove-Item -LiteralPath $manifest.installed_jar -Force
 }
 
-if (Test-Path $InstallRoot) {
+if (Test-Path -LiteralPath $InstallRoot) {
     Invoke-DeferredCleanup -TargetDir $InstallRoot
 }
 
@@ -192,5 +249,5 @@ if ($manifest.configured_clients) {
     }
 }
 Write-Host ""
-Write-Host "Scheduled removal of the local install directory."
+Write-Host "Scheduled removal of local installation files (other files and backups are preserved)."
 Write-Host "Restart your MCP client if it is running."
